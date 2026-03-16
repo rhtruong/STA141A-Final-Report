@@ -1,0 +1,263 @@
+---
+title: "Final-report"
+author: "Ryan Truong"
+date: "2026-03-15"
+output: 
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    highlight: tango
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.align = 'center', fig.width = 10, fig.height = 6
+)
+
+library(tidyverse)
+library(lubridate)
+library(caret)
+library(pROC)
+library(xgboost)
+library(plotly)
+```
+
+# Abstract
+
+Wildfires are an inevitable part of the ecosystem, but massive fires cause billions in damage and threaten communities. This project aims to build a predictive model which can predict whether a notable wildfire will occur in a certain location in a given month. Because predicting a fire requires knowing where fires didn't happen, I first transformed the raw point-event data into a continuous spatiotemporal grid.
+
+Through exploratory data analysis, I learned that the massive summer spike in fire volume is almost exclusively driven by lightning strikes rather than human activity. To predict these events, I built an XGBoost classifier. To ensure the model reflects real-world forecasting capabilities, I utilized a strict chronological split—training on data before 2008 and validating on 2009-2011. The model achieved strong predictive performance (AUC), proving that historical geographic memory and seasonal cycles are highly reliable indicators of severe fire risk.
+
+# Introduction and Background
+
+What is the problem? If you look at raw wildfire data, the first thing you'll notice is that the vast majority of fires are of very low acreage. If we want to help forestry departments allocate their limited resources (like helicopters and hotshot crews), building a model that predicts every tiny campfire is useless.
+
+Instead, we need to focus on the big ones. In wildland firefighting, 300 acres is a standard threshold used to classify large grass and brush fires. Looking at this as a binary classification problem, can we predict if a specific geographic area during a specific month will experience a fire of 300 acres or more?
+
+The challenge is that the provided dataset is a list of fires. It tells us when and where a fire did happen. But a machine learning model can't learn what "dangerous" looks like unless we also show it what "safe" looks like. Models do not understand the world as we do, we have to tell it what certain context and features means. We have to create the negative class (where fires didn't happen). To do this, I will break the United States into a grid and look at it month-by-month.
+
+# Data Preprocessing 
+
+To transition from a list of points to a structured dataset, I laid a 2x2 degree latitude/longitude grid over the US. For every grid square and every month of every year in the dataset, I calculated whether a notable fire occurred.
+
+Since there isn't much external weather data to work with, I aim to extract as much environmental data as possible from the timestamps and locations. Firstly by introducing cyclical time, because the calendar is a loop, not a straight line. December (12) is mathematically right next to January (1). To help the model understand seasons without getting confused by linear numbers, I converted the month into cyclical sine and cosine waves. Additionally, I grouped the fire causes into "Natural" (lightning) vs "Human" to see if the ignition source changes how dangerous a season is.
+    
+```{r}
+df_raw <- read_csv("wildfires_sample_100k.csv")
+
+df_clean <- df_raw %>%
+  drop_na(LATITUDE, LONGITUDE, FIRE_YEAR, DISCOVERY_DOY, FIRE_SIZE) %>%
+  mutate(
+    Date = as.Date(DISCOVERY_DOY - 1, origin = paste0(FIRE_YEAR, "-01-01")),
+    Month = month(Date),
+    Grid_Lat = round(LATITUDE / 2) * 2,
+    Grid_Lon = round(LONGITUDE / 2) * 2,
+    Cause_Type = ifelse(STAT_CAUSE_DESCR == "Lightning", "Natural", "Human_or_Other")
+  )
+
+active_grids <- df_clean %>% distinct(Grid_Lat, Grid_Lon)
+
+master_grid <- expand_grid(
+  Grid_Lat = active_grids$Grid_Lat,
+  Grid_Lon = active_grids$Grid_Lon,
+  FIRE_YEAR = unique(df_clean$FIRE_YEAR),
+  Month = 1:12
+) %>%
+  inner_join(active_grids, by = c("Grid_Lat", "Grid_Lon"))
+
+grid_monthly <- df_clean %>%
+  group_by(Grid_Lat, Grid_Lon, FIRE_YEAR, Month) %>%
+  summarize(
+    Notable_Fire = ifelse(any(FIRE_SIZE >= 300), 1, 0),
+    Total_Fires = n(),
+    .groups = "drop"
+  )
+
+model_df <- master_grid %>%
+  left_join(grid_monthly, by = c("Grid_Lat", "Grid_Lon", "FIRE_YEAR", "Month")) %>%
+  mutate(
+    Notable_Fire = replace_na(Notable_Fire, 0), 
+    Month_sin = sin(2 * pi * Month / 12),
+    Month_cos = cos(2 * pi * Month / 12)
+  )
+
+dataset_summary <- data.frame(
+  Property = c("Total Observations (Size)", "Time Period (Years)", "Spatial Unit", "Outcome Variable", "Predictors Used"),
+  Value = c(
+    nrow(model_df), 
+    paste(min(model_df$FIRE_YEAR), "-", max(model_df$FIRE_YEAR)), 
+    "2x2 Degree Lat/Lon Grid by Month", 
+    "Notable_Fire (Binary: 1 if >=300 acres, else 0)", 
+    "Grid_Lat, Grid_Lon, Month_sin, Month_cos, Historical_Risk"
+  )
+)
+knitr::kable(dataset_summary, caption = "Summary of the Final Modeling Dataset")
+```
+
+
+# Exploratory Data Analysis
+
+Before modeling, I want to form hypotheses about why fires happen and check if the data supports them. We know there are typically more fires in the West. But is the probability of a fire becoming massive actually higher there, or do they just have a higher sheer volume of tiny fires?
+
+Starting off by calculating the historical probability of a notable fire by grid square and mapping it. (Able to hover over the points on the map below to see the exact coordinates and probabilities)
+
+```{r}
+spatial_risk <- model_df %>%
+  group_by(Grid_Lon, Grid_Lat) %>%
+  summarize(
+    Months_Sampled = n(),
+    Notable_Months = sum(Notable_Fire),
+    Risk_Prob = Notable_Months / Months_Sampled,
+    .groups = 'drop'
+  ) %>%
+  filter(Notable_Months > 0)
+
+
+p_map <- ggplot(spatial_risk, aes(x = Grid_Lon, y = Grid_Lat, 
+                                  size = Risk_Prob, color = Risk_Prob,
+                                  text = paste("Lon:", Grid_Lon, "<br>Lat:", Grid_Lat, "<br>Risk Prob:", round(Risk_Prob, 3)))) +
+  geom_point(alpha = 0.8) +
+  scale_color_viridis_c(option = "inferno", name = "Risk Probability") +
+  labs(title = "Where do fires get out of control?", x = "Longitude", y = "Latitude", size="Probability") +
+  theme_minimal()
+
+ggplotly(p_map, tooltip = "text")
+```
+
+The probability of a fire escalating beyond 300 acres is heavily clustered in the West and specific areas of the Southeast (like Florida). Because location dictates baseline danger, calculating a "Historical Risk" score for each grid square will be vital for our model.
+
+Fires spike in the summer because it's hot and dry. But how do they actually start? Do people get careless on camping trips, or is it natural?
+
+```{r}
+cause_seasonality <- df_clean %>%
+  group_by(Month, Cause_Type) %>%
+  summarize(Count = n(), .groups = 'drop')
+
+p_cause <- ggplot(cause_seasonality, aes(x = factor(Month), y = Count, fill = Cause_Type)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = c("Human_or_Other" = "#d95f02", "Natural" = "#1b9e77")) +
+  labs(title = "Who starts the fires? Humans vs. Lightning",
+       x = "Month", y = "Total Fire Count", fill = "Cause") +
+  theme_minimal()
+
+ggplotly(p_cause)
+```
+
+# Modeling
+
+
+The most common methodological error in time-series and spatial modeling is random cross-validation. If I shuffle the dataset randomly, the model might use a fire from 2014 to help it predict a fire in 2005. 
+
+My approach was to strictly partitioned the data chronologically. The model will train entirely on the past ($\le$ 2008) and take its final evaluation on unseen future data (2009-2011). Furthermore, I calculated the crucial `Historical_Risk` feature only on the training dataset, guaranteeing that future events do not leak backward into the past.
+
+```{r modeling-setup}
+train_data <- model_df %>% filter(FIRE_YEAR <= 2008)
+valid_data <- model_df %>% filter(FIRE_YEAR > 2008 & FIRE_YEAR <= 2011)
+
+grid_risk_profile <- train_data %>%
+  group_by(Grid_Lat, Grid_Lon) %>%
+  summarize(Historical_Risk = mean(Notable_Fire), .groups = 'drop')
+
+train_data <- train_data %>% 
+  left_join(grid_risk_profile, by = c("Grid_Lat", "Grid_Lon")) %>% 
+  replace_na(list(Historical_Risk = 0))
+
+valid_data <- valid_data %>% 
+  left_join(grid_risk_profile, by = c("Grid_Lat", "Grid_Lon")) %>% 
+  replace_na(list(Historical_Risk = 0))
+
+predictors <- c("Grid_Lat", "Grid_Lon", "Month_sin", "Month_cos", "Historical_Risk")
+```
+
+### Establishing a Baseline Model (Logistic Regression)
+In data science, we cannot just assume a complex machine learning model is necessary. We must prove it by first establishing a simple baseline. I will train a standard Logistic Regression model using our engineered features to evaluate its predictive power.
+
+```{r train-baseline}
+baseline_model <- glm(
+  Notable_Fire ~ Grid_Lat + Grid_Lon + Month_sin + Month_cos + Historical_Risk,
+  data = train_data,
+  family = "binomial"
+)
+
+preds_baseline <- predict(baseline_model, newdata = valid_data, type = "response")
+```
+
+The issue with Logistic Regression here is twofold: 
+1. **Class Imbalance:** It is heavily biased toward predicting "0" because massive fires are so rare.
+2. **Linear Constraints:** August is highly dangerous in California, but August in snowy Alaska is completely safe. A linear equation struggles to understand these complex, non-linear location-based interactions.
+
+
+### Model Selection: XGBoost
+
+I opted to use eXtreme Gradient Boosting (XGBoost) instead of a basic Logistic Regression for two massive reasons. The first was to address the class imbalance as notable fires are incredibly rare. A simple model will just guess "No Fire" 99% of the time to look accurate. XGBoost allows me to use a scale_pos_weight parameter to heavily penalize the model for missing a big fire. Another thing was complex interactions. August is dangerous in California, but August in Alaska is relatively safe. XGBoost uses decision trees that easily understand these complex "if/then" location-based rules, whereas linear models struggle with this.
+
+```{r train-xgboost}
+dtrain <- xgb.DMatrix(data = as.matrix(train_data[, predictors]), label = train_data$Notable_Fire)
+dvalid <- xgb.DMatrix(data = as.matrix(valid_data[, predictors]), label = valid_data$Notable_Fire)
+
+imbalance_ratio <- sum(train_data$Notable_Fire == 0) / sum(train_data$Notable_Fire == 1)
+
+params <- list(
+  objective = "binary:logistic",
+  eval_metric = "auc",
+  max_depth = 5,             
+  eta = 0.05,                
+  scale_pos_weight = imbalance_ratio
+)
+
+set.seed(42)
+xgb_model <- xgb.train(
+  params = params,
+  data = dtrain,
+  nrounds = 200,
+  watchlist = list(train = dtrain, val = dvalid),
+  early_stopping_rounds = 20,
+  verbose = 0
+)
+
+preds_xgb <- predict(xgb_model, dvalid)
+```
+
+# Model Fitting and Validation 
+
+I will evaluate the model using AUC (Area Under the ROC Curve). Standard accuracy is misleading here, but AUC measures how well the model ranks a dangerous month above a safe month.
+
+```{r}
+roc_baseline <- roc(valid_data$Notable_Fire, preds_baseline)
+roc_xgb <- roc(valid_data$Notable_Fire, preds_xgb)
+
+
+ggroc(list("Logistic Regression (Baseline)" = roc_baseline, 
+           "XGBoost (Advanced)" = roc_xgb), linewidth = 1.2) +
+  geom_abline(intercept = 1, slope = 1, linetype = "dashed", color = "gray50", linewidth = 1) +
+  scale_color_manual(values = c("Logistic Regression (Baseline)" = "#e74c3c", 
+                                "XGBoost (Advanced)" = "#2980b9")) +
+  labs(
+    title = "Model Performance Comparison on Unseen Future Data",
+    subtitle = paste0("Baseline AUC = ", round(auc(roc_baseline), 3), 
+                      " | XGBoost AUC = ", round(auc(roc_xgb), 3)),
+    x = "Specificity",
+    y = "Sensitivity",
+    color = "Model"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", size = 14),
+        legend.position = "bottom")
+```
+The advanced model clearly outperformed the linear baseline. XGBoost's ability to handle non-linear spatial boundaries and heavily weight the minority class resulted in a robust final AUC.
+
+```{r}
+importance_matrix <- xgb.importance(feature_names = predictors, model = xgb_model)
+xgb.plot.importance(importance_matrix, main = "Which features drove the predictions?", col = "#27ae60")
+```
+We can see that historical risk is the dominant predictor, followed closely by coordinate positioning and seasonal timing.
+
+
+# Summary
+This project focused on building a model to predict massive, destructive wildfires.
+
+By taking the time to structure the data into a spatiotemporal grid, I was able to define both the danger and safety zones. Exploratory Data Analysis revealed that the risk of a fire escalating beyond 300 acres is largely concentrated in the Western United States, and the drastic spike in summer incidents is fundamentally driven by natural lightning strikes rather than human activity.
+
+To build off these findings, an XGBoost classifier was trained against a Logistic Regression baseline. Methodological rigor was prioritized by enforcing a strict chronological validation split, which successfully prevented data leakage. The XGBoost model demonstrated superior performance, proving highly capable of mapping the non-linear interactions between seasonal timing and geographic location. From an applied perspective, this methodology provides a framework for forestry departments to evaluate high-probability grids ahead of time, allowing for the proactive pre-staging of firefighting resources before an ignition event occurs.
